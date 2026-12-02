@@ -1,7 +1,7 @@
 """
 title: Mimi Image
 author: tito
-version: 0.4.2
+version: 0.4.3
 description: Sửa ảnh đã gửi hoặc vẽ ảnh mới qua OpenRouter (Mimi + Tito).
 """
 
@@ -388,18 +388,113 @@ async def _load_file_bytes(file_id: str, user) -> bytes | None:
         return None
 
 
-async def _find_image(messages, files, user) -> bytes | None:
-    """The user's newest photo: inline data-URL part first, then attached files (bare id, /api/v1/files/<id>/content, data URL)."""
-    raw = _last_user_image(messages)
-    if raw is not None:
-        return raw
-    for fid, data in _image_candidates(messages, files):
-        if data is not None:
-            return data
-        raw = await _load_file_bytes(fid, user)
-        if raw:
-            return raw
-    return None
+def _msg_refs(msg) -> list:
+    """Image refs of ONE message, newest-first: [(file_id, data_bytes)]. Content data-URL parts first, then ``files``."""
+    out = []
+    if not isinstance(msg, dict):
+        return out
+    content = msg.get('content')
+    if isinstance(content, list):
+        for part in reversed(content):
+            if isinstance(part, dict) and part.get('type') == 'image_url':
+                image = part.get('image_url')
+                raw = _decode_data_url(image.get('url') if isinstance(image, dict) else None)
+                if raw is not None:
+                    out.append((None, raw))
+    if isinstance(msg.get('files'), list):
+        for entry in reversed(msg['files']):
+            ref = _file_entry_image(entry)
+            if ref != (None, None):
+                out.append(ref)
+    return out
+
+
+async def _chat_chain(metadata, user) -> list:
+    """The saved chat's messages newest-first (follows parentId from the message being generated); [] if unavailable."""
+    try:
+        md = metadata or {}
+        chat_id = md.get('chat_id')
+        mid = md.get('assistant_message_id') or md.get('message_id')
+        if not chat_id or str(chat_id).startswith('local'):
+            return []
+        from open_webui.models.chats import Chats
+
+        item = await Chats.get_chat_by_id(chat_id)
+        uid = _user_id(user)
+        if item is None or (item.user_id != uid and not (isinstance(user, dict) and user.get('role') == 'admin')):
+            return []
+        legacy = ((item.chat or {}).get('history') or {})
+        legacy_msgs = legacy.get('messages') or {}
+        msgs = dict(await Chats.get_messages_map_by_chat_id(chat_id) or {})
+        for k, lm in legacy_msgs.items():  # the embedded history can hold files/parent links the rows lack: merge, never drop
+            if not isinstance(lm, dict):
+                continue
+            if k not in msgs:
+                msgs[k] = lm
+            else:
+                msgs[k] = {**msgs[k], **{f: lm[f] for f in ('parentId', 'childrenIds', 'timestamp', 'files', 'role') if lm.get(f) and not msgs[k].get(f)}}
+        cur = mid if mid in msgs else legacy.get('currentId')
+        # Saved assistant rows often lose parentId: infer it (childrenIds, then timestamp order with alternating roles).
+        parent = {k: v['parentId'] for k, v in msgs.items() if isinstance(v, dict) and v.get('parentId') in msgs}
+        for k, v in msgs.items():
+            for child in (v.get('childrenIds') or []) if isinstance(v, dict) else []:
+                if child in msgs and child not in parent:
+                    parent[child] = k
+        order = sorted(msgs, key=lambda k: (msgs[k].get('timestamp') or 0, list(msgs).index(k)))
+        for pos, k in enumerate(order):
+            if k not in parent:
+                role = msgs[k].get('role')
+                for prev in reversed(order[:pos]):
+                    if msgs[prev].get('role') != role:
+                        parent[k] = prev
+                        break
+        out, seen = [], set()
+        while cur and cur in msgs and cur not in seen:
+            seen.add(cur)
+            out.append(msgs[cur])
+            cur = parent.get(cur)
+        return out
+    except Exception:
+        logger.error('TITO-ERR mimi_image chat_chain failed', exc_info=True)
+        return []
+
+
+async def _image_timeline(messages, files, metadata, user) -> list:
+    """Every image in the chat, NEWEST first: [(role, file_id, data_bytes)].
+
+    The current turn's own upload is newest; then the saved chat (user uploads AND assistant tool outputs, which
+    ``__messages__`` often lacks); then ``__messages__`` and ``__files__`` as fallbacks. A newer image always wins."""
+    out, seen = [], set()
+
+    def add(role, refs):
+        for fid, data in refs:
+            if fid is not None and fid in seen:
+                continue
+            if fid is not None:
+                seen.add(fid)
+            out.append((role, fid, data))
+
+    msgs = [m for m in (messages or []) if isinstance(m, dict)]
+    if msgs and msgs[-1].get('role') == 'user':
+        add('user', _msg_refs(msgs[-1]))
+    add('user', _msg_refs((metadata or {}).get('user_message')))
+    for m in await _chat_chain(metadata, user):
+        add(m.get('role') or 'user', _msg_refs(m))
+    for m in reversed(msgs):
+        add(m.get('role') or 'user', _msg_refs(m))
+    add('user', [ref for ref in (_file_entry_image(e) for e in reversed(files or [])) if ref != (None, None)])
+    return out
+
+
+async def _find_image(messages, files, user, metadata=None) -> bytes | None:
+    """The newest image anywhere in the chat (user upload or earlier tool output); None if there is none or it cannot be read."""
+    timeline = await _image_timeline(messages, files, metadata, user)
+    if not timeline:
+        return None
+    _role, fid, data = timeline[0]
+    if data is not None:
+        return data
+    return await _load_file_bytes(fid, user) or None
 
 
 def _to_jpeg(raw: bytes) -> tuple[bytes, int, int]:
@@ -610,7 +705,7 @@ class Tools:
         """
         Sửa ảnh mà người dùng đã gửi trong chat.
 
-        Dùng cho MỌI yêu cầu sửa ảnh đã gửi. Luôn sửa từ ảnh GỐC người dùng gửi.
+        Dùng cho MỌI yêu cầu sửa ảnh đã gửi. Luôn sửa trên ảnh MỚI NHẤT trong chat (ảnh người dùng vừa gửi, hoặc ảnh Mimi vừa sửa xong), giữ nguyên những chỗ đã sửa trước đó.
         ``kind``: một hoặc hai mã, cách nhau dấu phẩy. Mặc định "beauty" (làm đẹp nhẹ
         người trong ảnh, luôn có).
         haze = ảnh mờ, nhạt màu, như có sương; dim = tối, thiếu sáng, ban đêm;
@@ -631,7 +726,7 @@ class Tools:
         key, refused = self._gate('edit', __user__, started)
         if refused:
             return refused
-        raw = await _find_image(__messages__, __files__ or (__metadata__ or {}).get('files'), __user__)
+        raw = await _find_image(__messages__, __files__ or (__metadata__ or {}).get('files'), __user__, __metadata__)
         if raw is None:
             _log_call('edit', 0, started, None, 0, 0)
             return NO_PHOTO

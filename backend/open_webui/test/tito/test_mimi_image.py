@@ -274,7 +274,7 @@ def test_cap_charges_only_success_and_fails_open(monkeypatch, tmp_path):
 
 
 def test_last_user_image_wins_and_missing_photo_refused(monkeypatch, tmp_path):
-    # SOURCE: AC5 - search from the end for the last user image; assistant image ignored.
+    # SOURCE: AC5 superseded by v0.4.3 (Tony 03:20 PST Dec 2) - the newest image anywhere wins, assistant output included.
     _require()
     captured = _patch_http(monkeypatch)
     _patch_save(monkeypatch)
@@ -283,9 +283,9 @@ def test_last_user_image_wins_and_missing_photo_refused(monkeypatch, tmp_path):
             _msg('assistant', _jpeg_url((10, 10)))]
     assert asyncio.run(_edit(_tools(tmp_path), __messages__=msgs)) == DONE_TEXT
     _, img = _sent_image(captured)
-    assert img.size == (80, 40)
+    assert img.size == (10, 10)
     _no_http(monkeypatch)
-    for msgs in ([_msg('user', None), _msg('assistant', _jpeg_url())], []):
+    for msgs in ([_msg('user', None), _msg('assistant', None)], []):
         assert asyncio.run(_edit(_tools(tmp_path), __messages__=msgs)) == NO_PHOTO
 
 
@@ -723,7 +723,7 @@ def test_wait_ticker_emits_working_statuses_then_done(monkeypatch, tmp_path):
     # SOURCE: v0.4.1 SPEC 1+2 - while the slow HTTP call runs, a ticker emits
     # done=False wait statuses every TICK_SECONDS; the last status is done=True.
     _require()
-    assert 'version: 0.4.2' in (module.__doc__ or '')
+    assert 'version: 0.4.3' in (module.__doc__ or '')
     assert '"- ' not in (module.Tools.edit_image.__doc__ or '')
     _patch_save(monkeypatch)
 
@@ -818,3 +818,58 @@ def test_failure_strings_carry_the_marker():
     _require()
     assert all(x.startswith('THẤT BẠI: ') for x in (module.OFF_TEXT, module.NO_KEY, module.NOT_ALLOWED, module.CAP_TEXT, module.NO_PHOTO, module._error('500', 'T1')))
     assert not module.DONE_TEXT.startswith('THẤT BẠI')
+
+
+# SOURCE: v0.4.3 - edits iterate on the NEWEST image in the chat (tool output or user upload), not the original upload.
+_A, _B, _C = ('a0000000-1111-4222-8333-444455556666', 'b0000000-1111-4222-8333-444455556666', 'c0000000-1111-4222-8333-444455556666')
+
+
+def _timeline_env(monkeypatch, chain):
+    blobs = {_A: b'UPLOAD-A', _B: b'EDIT-B', _C: b'UPLOAD-C'}
+    mod = _require()
+
+    async def fake_load(file_id, user):
+        return blobs.get(file_id)
+
+    async def fake_chain(metadata, user):
+        return chain
+
+    monkeypatch.setattr(mod, '_load_file_bytes', fake_load)
+    monkeypatch.setattr(mod, '_chat_chain', fake_chain)
+    return mod
+
+
+def _f(i):
+    return [{'id': i, 'type': 'image', 'url': i}]
+
+
+def _out(i):
+    return [{'type': 'image', 'url': f'/api/v1/files/{i}/content'}]
+
+
+def test_followup_picks_the_edit_output_not_the_upload(monkeypatch):
+    chain = [
+        {'role': 'assistant', 'content': ''},
+        {'role': 'user', 'content': 'blue'},
+        {'role': 'assistant', 'content': 'done', 'files': _out(_B)},
+        {'role': 'user', 'content': 'x', 'files': _f(_A)},
+    ]
+    mod = _timeline_env(monkeypatch, chain)
+    msgs = [{'role': 'user', 'content': 'x', 'files': _f(_A)}, {'role': 'assistant', 'content': 'done'}, {'role': 'user', 'content': 'blue'}]
+    assert asyncio.run(mod._find_image(msgs, None, USER, {'chat_id': 'c1'})) == b'EDIT-B'
+
+
+def test_new_upload_after_an_edit_wins(monkeypatch):
+    chain = [{'role': 'user', 'content': 'new', 'files': _f(_C)}, {'role': 'assistant', 'files': _out(_B)}, {'role': 'user', 'files': _f(_A)}]
+    mod = _timeline_env(monkeypatch, chain)
+    msgs = [{'role': 'user', 'content': 'new', 'files': _f(_C)}]
+    assert asyncio.run(mod._find_image(msgs, None, USER, {'chat_id': 'c1'})) == b'UPLOAD-C'
+
+
+def test_only_upload_and_timeline_order(monkeypatch):
+    mod = _timeline_env(monkeypatch, [{'role': 'assistant', 'content': ''}, {'role': 'user', 'files': _f(_A)}])
+    assert asyncio.run(mod._find_image([{'role': 'user', 'content': 'x'}], None, USER, {'chat_id': 'c1'})) == b'UPLOAD-A'
+    chain = [{'role': 'assistant', 'files': _out(_B)}, {'role': 'user', 'files': _f(_A)}]
+    mod = _timeline_env(monkeypatch, chain)
+    tl = asyncio.run(mod._image_timeline([{'role': 'user', 'content': 'x'}], None, {'chat_id': 'c1'}, USER))
+    assert [(r, f) for r, f, _d in tl] == [('assistant', _B), ('user', _A)]
