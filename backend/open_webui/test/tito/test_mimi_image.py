@@ -52,11 +52,11 @@ REQ = object()
 SAVED_URL = '/api/v1/files/abc/content'
 PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'P' * 92  # 100 bytes: output size is easy to spot
 B64 = base64.b64encode(PNG_BYTES).decode()
-OFF_TEXT = 'Tính năng sửa ảnh đang tắt.'
-NO_KEY = 'Chưa có khóa để sửa ảnh.'
-NOT_ALLOWED = 'Tính năng này chưa mở cho tài khoản của bạn.'
-CAP_TEXT = 'Hôm nay đã sửa đủ số ảnh rồi, mai mình làm tiếp nhé.'
-NO_PHOTO = 'Mình chưa thấy ảnh nào, bạn gửi ảnh lên giúp mình nhé.'
+OFF_TEXT = 'THẤT BẠI: Tính năng sửa ảnh đang tắt.'
+NO_KEY = 'THẤT BẠI: Chưa có khóa để sửa ảnh.'
+NOT_ALLOWED = 'THẤT BẠI: Tính năng này chưa mở cho tài khoản của bạn.'
+CAP_TEXT = 'THẤT BẠI: Hôm nay đã sửa đủ số ảnh rồi, mai mình làm tiếp nhé.'
+NO_PHOTO = 'THẤT BẠI: Mình chưa thấy ảnh nào, bạn gửi ảnh lên giúp mình nhé.'
 DONE_TEXT = 'Xong rồi, ảnh đã sửa ở trên nè.'
 DONE_GEN_TEXT = 'Xong rồi, ảnh ở trên nè.'
 
@@ -262,7 +262,7 @@ def test_cap_charges_only_success_and_fails_open(monkeypatch, tmp_path):
     err = urllib.error.HTTPError(module.API_URL, 500, 'Boom', {}, io.BytesIO(b''))
     _patch_http(monkeypatch, error=err)
     t2 = _tools(tmp_path)  # cap 1.0, so this reaches HTTP and must not charge
-    assert asyncio.run(_edit(t2)).startswith('Chưa sửa được ảnh (mã 500).')
+    assert asyncio.run(_edit(t2)).startswith('THẤT BẠI: Chưa sửa được ảnh (mã 500).')
     assert _spend(spend_file) == pytest.approx({_spend_key(): 0.04})
     # SOURCE: AC4 - SPEND_FILE empty -> <DATA_DIR>/mimi_image_spend.json.
     data_dir = tmp_path / 'data'
@@ -525,18 +525,18 @@ def test_errors_use_status_codes_and_incident_logs_body_never_shows_it(monkeypat
     _patch_http(monkeypatch, error=err)
     with caplog.at_level(logging.INFO):
         out = asyncio.run(_edit(_tools(tmp_path)))
-    assert re.fullmatch(r'Chưa sửa được ảnh \(mã 403\)\. \(mã lỗi T\d{4}-[0-9a-f]{4}\)', out)
+    assert re.fullmatch(r'THẤT BẠI: Chưa sửa được ảnh \(mã 403\)\. \(mã lỗi T\d{4}-[0-9a-f]{4}\)', out)
     assert re.search(r'TITO-ERR T\d{4}-[0-9a-f]{4} mimi_image 403', caplog.text)
     assert 'PROVIDER-ERR-BODY' not in out and 'PROVIDER-ERR-BODY' in caplog.text
     _patch_http(monkeypatch, error=TimeoutError())
     with caplog.at_level(logging.INFO):
         out = asyncio.run(_edit(_tools(tmp_path)))
-    assert re.fullmatch(r'Chưa sửa được ảnh \(mã timeout\)\. \(mã lỗi T\d{4}-[0-9a-f]{4}\)', out)
+    assert re.fullmatch(r'THẤT BẠI: Chưa sửa được ảnh \(mã timeout\)\. \(mã lỗi T\d{4}-[0-9a-f]{4}\)', out)
     assert re.search(r'TITO-ERR T\d{4}-[0-9a-f]{4} mimi_image timeout', caplog.text)
     _patch_http(monkeypatch, payload={'data': [], 'usage': {'cost': 0.0}})
     with caplog.at_level(logging.INFO):
         out = asyncio.run(_gen(_tools(tmp_path)))
-    assert re.fullmatch(r'Chưa sửa được ảnh \(mã empty\)\. \(mã lỗi T\d{4}-[0-9a-f]{4}\)', out)
+    assert re.fullmatch(r'THẤT BẠI: Chưa sửa được ảnh \(mã empty\)\. \(mã lỗi T\d{4}-[0-9a-f]{4}\)', out)
     assert re.search(r'TITO-ERR T\d{4}-[0-9a-f]{4} mimi_image empty', caplog.text)
 
 
@@ -723,7 +723,7 @@ def test_wait_ticker_emits_working_statuses_then_done(monkeypatch, tmp_path):
     # SOURCE: v0.4.1 SPEC 1+2 - while the slow HTTP call runs, a ticker emits
     # done=False wait statuses every TICK_SECONDS; the last status is done=True.
     _require()
-    assert 'version: 0.4.1' in (module.__doc__ or '')
+    assert 'version: 0.4.2' in (module.__doc__ or '')
     assert '"- ' not in (module.Tools.edit_image.__doc__ or '')
     _patch_save(monkeypatch)
 
@@ -768,7 +768,7 @@ def test_http_error_logs_json_message_or_raw_body_never_user_text(monkeypatch, t
     with caplog.at_level(logging.ERROR):
         out = asyncio.run(_edit(_tools(tmp_path)))
     assert msg in caplog.text and msg not in out
-    assert re.fullmatch(r'Chưa sửa được ảnh \(mã 429\)\. \(mã lỗi T\d{4}-[0-9a-f]{4}\)', out)
+    assert re.fullmatch(r'THẤT BẠI: Chưa sửa được ảnh \(mã 429\)\. \(mã lỗi T\d{4}-[0-9a-f]{4}\)', out)
     assert KEY not in caplog.text
     caplog.clear()
     raw = b'UPSTREAM-RAW-ERROR ' + b'x' * 400
@@ -780,3 +780,41 @@ def test_http_error_logs_json_message_or_raw_body_never_user_text(monkeypatch, t
     assert 'x' * 201 not in caplog.text
     assert 'UPSTREAM-RAW-ERROR' not in out
 
+
+
+# SOURCE: v0.4.2 - Conduit attaches photos as OWUI file ids (message ``files``), not data-URL parts.
+def _fid_png(monkeypatch, fid='a879fafa-1111-4222-8333-444455556666'):
+    seen = []
+
+    async def fake(file_id, user):
+        seen.append(file_id)
+        return PNG_BYTES if file_id == fid else None
+
+    monkeypatch.setattr(_require(), '_load_file_bytes', fake)
+    return fid, seen
+
+
+def test_find_image_data_url_part_wins_without_lookup(monkeypatch):
+    fid, seen = _fid_png(monkeypatch)
+    msgs = [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + B64}}]}]
+    assert asyncio.run(module._find_image(msgs, None, USER)) == PNG_BYTES and not seen
+
+
+@pytest.mark.parametrize('url', ['{fid}', '/api/v1/files/{fid}/content'])
+def test_find_image_resolves_bare_id_and_files_url(monkeypatch, url):
+    fid, seen = _fid_png(monkeypatch)
+    msgs = [{'role': 'user', 'content': 'x', 'files': [{'id': fid, 'type': 'image', 'url': url.format(fid=fid)}]}]
+    assert asyncio.run(module._find_image(msgs, None, USER)) == PNG_BYTES and seen == [fid]
+
+
+def test_find_image_ignores_non_image_files_and_unknown_ids(monkeypatch):
+    fid, seen = _fid_png(monkeypatch)
+    assert asyncio.run(module._find_image([{'role': 'user', 'content': 'x', 'files': [{'id': fid, 'type': 'file'}]}], None, USER)) is None
+    other = 'b879fafa-1111-4222-8333-444455556666'
+    assert asyncio.run(module._find_image([{'role': 'user', 'content': 'x', 'files': [{'type': 'image', 'url': other}]}], None, USER)) is None
+
+
+def test_failure_strings_carry_the_marker():
+    _require()
+    assert all(x.startswith('THẤT BẠI: ') for x in (module.OFF_TEXT, module.NO_KEY, module.NOT_ALLOWED, module.CAP_TEXT, module.NO_PHOTO, module._error('500', 'T1')))
+    assert not module.DONE_TEXT.startswith('THẤT BẠI')

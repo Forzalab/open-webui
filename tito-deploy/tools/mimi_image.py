@@ -1,7 +1,7 @@
 """
 title: Mimi Image
 author: tito
-version: 0.4.1
+version: 0.4.2
 description: Sửa ảnh đã gửi hoặc vẽ ảnh mới qua OpenRouter (Mimi + Tito).
 """
 
@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import time
 import urllib.error
@@ -26,14 +27,15 @@ API_URL = 'https://openrouter.ai/api/v1/images'
 
 logger = logging.getLogger(__name__)
 
-OFF_TEXT = 'Tính năng sửa ảnh đang tắt.'
-NO_KEY = 'Chưa có khóa để sửa ảnh.'
-NOT_ALLOWED = 'Tính năng này chưa mở cho tài khoản của bạn.'
-CAP_TEXT = 'Hôm nay đã sửa đủ số ảnh rồi, mai mình làm tiếp nhé.'
-NO_PHOTO = 'Mình chưa thấy ảnh nào, bạn gửi ảnh lên giúp mình nhé.'
+FAIL = 'THẤT BẠI: '
+OFF_TEXT = FAIL + 'Tính năng sửa ảnh đang tắt.'
+NO_KEY = FAIL + 'Chưa có khóa để sửa ảnh.'
+NOT_ALLOWED = FAIL + 'Tính năng này chưa mở cho tài khoản của bạn.'
+CAP_TEXT = FAIL + 'Hôm nay đã sửa đủ số ảnh rồi, mai mình làm tiếp nhé.'
+NO_PHOTO = FAIL + 'Mình chưa thấy ảnh nào, bạn gửi ảnh lên giúp mình nhé.'
 DONE_TEXT = 'Xong rồi, ảnh đã sửa ở trên nè.'
 DONE_GEN_TEXT = 'Xong rồi, ảnh ở trên nè.'
-HTTP_ERROR = 'Chưa sửa được ảnh (mã {code}).'
+HTTP_ERROR = FAIL + 'Chưa sửa được ảnh (mã {code}).'
 
 TICK_SECONDS = 15
 WAIT_EDIT = 'Mimi vẫn đang sửa hình, chờ Mimi chút nha… ({n} giây)'
@@ -327,6 +329,79 @@ def _last_user_image(messages) -> bytes | None:
     return None
 
 
+_UUID = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+
+
+def _file_entry_image(entry):
+    """(file_id, data_bytes) for one message/__files__ entry that is an image; (None, None) otherwise."""
+    if not isinstance(entry, dict):
+        return None, None
+    inner = entry.get('file') if isinstance(entry.get('file'), dict) else {}
+    meta = inner.get('meta') if isinstance(inner.get('meta'), dict) else {}
+    ctype = str(entry.get('content_type') or meta.get('content_type') or '')
+    if entry.get('type') != 'image' and not ctype.startswith('image/'):
+        return None, None
+    url = entry.get('url')
+    raw = _decode_data_url(url)
+    if raw is not None:
+        return None, raw
+    fid = entry.get('id') or inner.get('id')
+    if not fid and isinstance(url, str):
+        m = _UUID.search(url)
+        fid = m.group(0) if m else (url if re.fullmatch(r'[\w-]{8,64}', url) else None)
+    return (str(fid) if fid else None), None
+
+
+def _image_candidates(messages, files=None) -> list:
+    """Newest-first image refs from user messages' ``files`` then ``__files__``: [(file_id, data_bytes)]."""
+    out = []
+    for msg in reversed(messages or []):
+        if isinstance(msg, dict) and msg.get('role') == 'user' and isinstance(msg.get('files'), list):
+            for entry in reversed(msg['files']):
+                ref = _file_entry_image(entry)
+                if ref != (None, None):
+                    out.append(ref)
+            if out:
+                break
+    for entry in reversed(files or []):
+        ref = _file_entry_image(entry)
+        if ref != (None, None) and ref not in out:
+            out.append(ref)
+    return out
+
+
+async def _load_file_bytes(file_id: str, user) -> bytes | None:
+    """Module seam: bytes of an Open WebUI file the user owns (admins: any), else None."""
+    try:
+        from open_webui.models.files import Files
+        from open_webui.storage.provider import Storage
+
+        item = await Files.get_file_by_id_and_user_id(file_id, _user_id(user))
+        if item is None and isinstance(user, dict) and user.get('role') == 'admin':
+            item = await Files.get_file_by_id(file_id)
+        if item is None or not item.path:
+            return None
+        with open(Storage.get_file(item.path), 'rb') as fh:
+            return fh.read()
+    except Exception:
+        logger.error('TITO-ERR mimi_image file_lookup failed', exc_info=True)
+        return None
+
+
+async def _find_image(messages, files, user) -> bytes | None:
+    """The user's newest photo: inline data-URL part first, then attached files (bare id, /api/v1/files/<id>/content, data URL)."""
+    raw = _last_user_image(messages)
+    if raw is not None:
+        return raw
+    for fid, data in _image_candidates(messages, files):
+        if data is not None:
+            return data
+        raw = await _load_file_bytes(fid, user)
+        if raw:
+            return raw
+    return None
+
+
 def _to_jpeg(raw: bytes) -> tuple[bytes, int, int]:
     """EXIF-transpose, RGB, JPEG q92: what the provider receives, plus its pixel size."""
     with Image.open(io.BytesIO(raw)) as img:
@@ -547,6 +622,8 @@ class Tools:
         nhìn mập/bụng to/tay to" mà KHÔNG nói muốn ốm hơn: chọn nguyên nhân trong ảnh (clothes/object/arm). Nếu họ NÓI muốn ốm hơn, thon hơn, trẻ hơn hay đổi dáng: viết đúng điều đó vào change, làm đúng ý họ, không bình luận."
         ``face``: chỉ khi làm đẹp người: tiếng Anh, một đoạn, tả khuôn mặt đúng như
         trong ảnh, không khen chê.
+        Nếu kết quả bắt đầu bằng THẤT BẠI: thì ảnh CHƯA được sửa. Nói thật là chưa được
+        và bảo họ làm gì; tuyệt đối không nói là đã xong.
         ``change``: tiếng Anh, chỉ chi tiết cho mã đã chọn: cái gì, ở đâu, của ai
         (ví dụ "the black bag strap across her chest").
         """
@@ -554,7 +631,7 @@ class Tools:
         key, refused = self._gate('edit', __user__, started)
         if refused:
             return refused
-        raw = _last_user_image(__messages__)
+        raw = await _find_image(__messages__, __files__ or (__metadata__ or {}).get('files'), __user__)
         if raw is None:
             _log_call('edit', 0, started, None, 0, 0)
             return NO_PHOTO
@@ -579,6 +656,7 @@ class Tools:
         """
         Vẽ một ảnh mới từ mô tả của người dùng (không cần ảnh đính kèm).
 
+        Nếu kết quả bắt đầu bằng THẤT BẠI: thì ảnh CHƯA được vẽ. Nói thật là chưa được, đừng nói đã xong.
         ``description`` viết bằng tiếng Anh, ngắn và cụ thể về ảnh muốn vẽ.
         """
         started = time.monotonic()
