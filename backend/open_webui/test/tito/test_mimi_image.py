@@ -723,7 +723,7 @@ def test_wait_ticker_emits_working_statuses_then_done(monkeypatch, tmp_path):
     # SOURCE: v0.4.1 SPEC 1+2 - while the slow HTTP call runs, a ticker emits
     # done=False wait statuses every TICK_SECONDS; the last status is done=True.
     _require()
-    assert 'version: 0.4.3' in (module.__doc__ or '')
+    assert 'version: 0.4.4' in (module.__doc__ or '')
     assert '"- ' not in (module.Tools.edit_image.__doc__ or '')
     _patch_save(monkeypatch)
 
@@ -873,3 +873,83 @@ def test_only_upload_and_timeline_order(monkeypatch):
     mod = _timeline_env(monkeypatch, chain)
     tl = asyncio.run(mod._image_timeline([{'role': 'user', 'content': 'x'}], None, {'chat_id': 'c1'}, USER))
     assert [(r, f) for r, f, _d in tl] == [('assistant', _B), ('user', _A)]
+
+
+# SOURCE: v0.4.4 - identity anchor: base = a tool output AND depth (edits since the newest user upload) >= MIMI_REF_AFTER
+# -> two input images [latest, original upload] and the reference prompt line.
+def _solid_url(color):
+    buf = io.BytesIO()
+    Image.new('RGB', (64, 64), color).save(buf, 'JPEG', quality=95)
+    return _url(buf.getvalue(), 'image/jpeg')
+
+
+RED, GREEN, BLUE, YELLOW = (230, 20, 20), (20, 200, 20), (20, 20, 230), (230, 230, 20)
+
+
+def _sent_images(captured):
+    out = []
+    for ref in _body(captured)['input_references']:
+        url = ref['image_url']['url']
+        img = Image.open(io.BytesIO(base64.b64decode(url.split(',', 1)[1]))).convert('RGB')
+        out.append(img.getpixel((32, 32)))
+    return out
+
+
+def _near(px, color):
+    return all(abs(a - b) < 60 for a, b in zip(px, color))
+
+
+def _chain(monkeypatch, tmp_path, msgs, **over):
+    captured = _patch_http(monkeypatch)
+    _patch_save(monkeypatch)
+    assert asyncio.run(_edit(_tools(tmp_path, **over), __messages__=msgs)) == DONE_TEXT
+    return captured
+
+
+def test_reference_image_depth_counting(monkeypatch, tmp_path):
+    U, E1, E2, U2, E3 = (_solid_url(c) for c in (RED, GREEN, BLUE, YELLOW, GREEN))
+    # depth 0 (only the upload): one image
+    c = _chain(monkeypatch, tmp_path, [_msg('user', U)])
+    assert len(_sent_images(c)) == 1
+    # depth 1 (upload -> e1): still one image, the edit output is the base
+    c = _chain(monkeypatch, tmp_path, [_msg('user', U), _msg('assistant', E1), _msg('user')])
+    px = _sent_images(c)
+    assert len(px) == 1 and _near(px[0], GREEN)
+    # depth 2 (upload -> e1 -> e2): two images [latest, original upload] + the reference line
+    c = _chain(monkeypatch, tmp_path, [_msg('user', U), _msg('assistant', E1), _msg('user'), _msg('assistant', E2), _msg('user')])
+    px = _sent_images(c)
+    assert len(px) == 2 and _near(px[0], BLUE) and _near(px[1], RED)
+    assert _body(c)['prompt'].startswith(module.REF_LINE + '\n')
+    # threshold is a valve: 99 = never, 1 = already at depth 1
+    c = _chain(monkeypatch, tmp_path, [_msg('user', U), _msg('assistant', E1), _msg('user'), _msg('assistant', E2), _msg('user')], MIMI_REF_AFTER=99)
+    assert len(_sent_images(c)) == 1 and module.REF_LINE not in _body(c)['prompt']
+    c = _chain(monkeypatch, tmp_path, [_msg('user', U), _msg('assistant', E1), _msg('user')], MIMI_REF_AFTER=1)
+    assert len(_sent_images(c)) == 2
+
+
+def test_new_upload_resets_the_chain_depth(monkeypatch, tmp_path):
+    U, E1, E2, U2, E3 = (_solid_url(c) for c in (RED, GREEN, BLUE, YELLOW, GREEN))
+    # a newer upload is the base with no reference
+    c = _chain(monkeypatch, tmp_path, [_msg('user', U), _msg('assistant', E1), _msg('assistant', E2), _msg('user', U2)])
+    px = _sent_images(c)
+    assert len(px) == 1 and _near(px[0], YELLOW)
+    # one edit after the new upload: depth 1 → one image; the reference would be U2, not the old U
+    c = _chain(monkeypatch, tmp_path, [_msg('user', U), _msg('assistant', E1), _msg('assistant', E2), _msg('user', U2), _msg('assistant', E3)])
+    assert len(_sent_images(c)) == 1
+    c = _chain(monkeypatch, tmp_path, [_msg('user', U), _msg('assistant', E1), _msg('user', U2), _msg('assistant', E3), _msg('assistant', E2)])
+    px = _sent_images(c)
+    assert len(px) == 2 and _near(px[0], BLUE) and _near(px[1], YELLOW)
+
+
+def test_reference_call_logs_two_inputs(monkeypatch, tmp_path, caplog):
+    U, E1, E2 = (_solid_url(c) for c in (RED, GREEN, BLUE))
+    with caplog.at_level(logging.INFO):
+        _chain(monkeypatch, tmp_path, [_msg('user', U), _msg('assistant', E1), _msg('assistant', E2)])
+    assert any('inputs=2' in r.getMessage() for r in caplog.records)
+
+
+def test_per_user_daily_cap_override():
+    mod = _require()
+    v = mod.Tools.Valves(DAILY_CAP_USD=1.0, DAILY_CAP_OVERRIDES='u-ngan=2.0, other=0.5')
+    assert mod._user_cap(v, {'id': 'u-ngan'}) == 2.0 and mod._user_cap(v, {'id': 'other'}) == 0.5
+    assert mod._user_cap(v, {'id': 'someone'}) == 1.0 and mod._user_cap(mod.Tools.Valves(), {'id': 'x'}) == 1.0

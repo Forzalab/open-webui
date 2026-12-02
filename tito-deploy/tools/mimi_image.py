@@ -1,7 +1,7 @@
 """
 title: Mimi Image
 author: tito
-version: 0.4.3
+version: 0.4.4
 description: Sửa ảnh đã gửi hoặc vẽ ảnh mới qua OpenRouter (Mimi + Tito).
 """
 
@@ -35,6 +35,8 @@ CAP_TEXT = FAIL + 'Hôm nay đã sửa đủ số ảnh rồi, mai mình làm ti
 NO_PHOTO = FAIL + 'Mình chưa thấy ảnh nào, bạn gửi ảnh lên giúp mình nhé.'
 DONE_TEXT = 'Xong rồi, ảnh đã sửa ở trên nè.'
 DONE_GEN_TEXT = 'Xong rồi, ảnh ở trên nè.'
+REF_LINE = ('Image 1 is the photo to edit. Image 2 is the original photo of the same person: use it only as the reference '
+            'for her face, identity, skin and age; do not copy its background, pose or other edits.')
 HTTP_ERROR = FAIL + 'Chưa sửa được ảnh (mã {code}).'
 
 TICK_SECONDS = 15
@@ -250,12 +252,12 @@ def _error(shown: object, code: str) -> str:
     return HTTP_ERROR.format(code=shown) + f' (mã lỗi {code})'
 
 
-def _log_call(op: str, ok: int, started: float, cost, in_bytes: int, out_bytes: int) -> None:
+def _log_call(op: str, ok: int, started: float, cost, in_bytes: int, out_bytes: int, inputs: int = 1) -> None:
     """One line per finished call: op/ok/secs/cost/sizes only, never prompt, text, key or base64."""
     secs = time.monotonic() - started
     logger.info(
-        '[TITO] mimi_image op=%s ok=%d secs=%.1f cost=%s in_bytes=%d out_bytes=%d',
-        op, ok, secs, '-' if cost is None else cost, in_bytes, out_bytes,
+        '[TITO] mimi_image op=%s ok=%d secs=%.1f cost=%s in_bytes=%d out_bytes=%d inputs=%d',
+        op, ok, secs, '-' if cost is None else cost, in_bytes, out_bytes, inputs,
     )
 
 
@@ -283,6 +285,19 @@ def _read_spend(path: str) -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _user_cap(valves, user) -> float:
+    """Daily cap in USD for this user: DAILY_CAP_OVERRIDES 'id=2.0,id2=1.5' wins, else DAILY_CAP_USD."""
+    cap = float(valves.DAILY_CAP_USD)
+    for part in str(getattr(valves, 'DAILY_CAP_OVERRIDES', '') or '').split(','):
+        uid, _, val = part.partition('=')
+        if uid.strip() and uid.strip() == _user_id(user):
+            try:
+                cap = float(val)
+            except ValueError:
+                pass
+    return cap
 
 
 def _spent_for(spend: dict, key: str) -> float:
@@ -440,8 +455,18 @@ async def _chat_chain(metadata, user) -> list:
             for child in (v.get('childrenIds') or []) if isinstance(v, dict) else []:
                 if child in msgs and child not in parent:
                     parent[child] = k
+        # Assistant rows often keep neither parentId nor timestamp, but each later USER row points back at the assistant
+        # before it and users keep timestamps: pair every unlinked assistant with the user just before that user.
         order = sorted(msgs, key=lambda k: (msgs[k].get('timestamp') or 0, list(msgs).index(k)))
-        for pos, k in enumerate(order):
+        users = [k for k in order if msgs[k].get('role') == 'user']
+        for k in order:
+            if k in parent or msgs[k].get('role') == 'user':
+                continue
+            nxt = next((u for u in users if msgs[u].get('parentId') == k), None)
+            cands = [u for u in users if nxt is None or order.index(u) < order.index(nxt)]
+            if cands and cands[-1] != k:
+                parent[k] = cands[-1]
+        for pos, k in enumerate(order):  # last resort for anything still unlinked: previous message of the other role
             if k not in parent:
                 role = msgs[k].get('role')
                 for prev in reversed(order[:pos]):
@@ -486,15 +511,31 @@ async def _image_timeline(messages, files, metadata, user) -> list:
     return out
 
 
-async def _find_image(messages, files, user, metadata=None) -> bytes | None:
-    """The newest image anywhere in the chat (user upload or earlier tool output); None if there is none or it cannot be read."""
+async def _find_base(messages, files, metadata, user, ref_after: int = 2):
+    """(base_bytes, reference_bytes_or_None, depth). Base = newest image anywhere. depth = edits (assistant images)
+    since the newest user upload. When the base is a tool output and depth >= ref_after, reference = that upload."""
     timeline = await _image_timeline(messages, files, metadata, user)
     if not timeline:
-        return None
-    _role, fid, data = timeline[0]
-    if data is not None:
-        return data
-    return await _load_file_bytes(fid, user) or None
+        return None, None, 0
+    role, fid, data = timeline[0]
+    raw = data if data is not None else await _load_file_bytes(fid, user)
+    if not raw:
+        return None, None, 0
+    depth = next((i for i, (r, _f, _d) in enumerate(timeline) if r == 'user'), len(timeline))
+    ref = None
+    if role == 'assistant' and depth >= max(1, int(ref_after)):
+        for r, f, d in timeline:
+            if r == 'user':
+                ref = d if d is not None else await _load_file_bytes(f, user)
+                break
+    logger.info('[TITO] mimi_chain depth=%d base=%s ref=%s timeline=%s', depth, role, bool(ref), ''.join(r[0] for r, _f, _d in timeline))
+    return raw, (ref or None), depth
+
+
+async def _find_image(messages, files, user, metadata=None) -> bytes | None:
+    """The newest image anywhere in the chat (user upload or earlier tool output); None if there is none or it cannot be read."""
+    raw, _ref, _depth = await _find_base(messages, files, metadata, user, 10**9)
+    return raw
 
 
 def _to_jpeg(raw: bytes) -> tuple[bytes, int, int]:
@@ -597,6 +638,8 @@ class Tools:
         ALLOWED_USER_IDS: str = ''
         SPEND_FILE: str = ''
         TIMEOUT_SECONDS: int = 120
+        MIMI_REF_AFTER: int = 2  # chained edits: from this many edits since the last upload, also send the original photo as a face reference
+        DAILY_CAP_OVERRIDES: str = ''  # per-user daily cap, 'user_id=2.0,other_id=1.5'; others use DAILY_CAP_USD
 
     def __init__(self):
         self.valves = self.Valves()
@@ -620,11 +663,12 @@ class Tools:
         spend_path = _spend_path(self.valves.SPEND_FILE)
         sk = _spend_key(user)
         price = float(self.valves.PRICE_PER_IMAGE_USD)
-        cap = float(self.valves.DAILY_CAP_USD)
+        cap = _user_cap(self.valves, user)
         if _spent_for(_read_spend(spend_path), sk) + price > cap + 1e-9:
             _log_call(op, 0, started, None, in_bytes, 0)
             return CAP_TEXT
 
+        refs = list(input_ref) if isinstance(input_ref, (list, tuple)) else ([input_ref] if input_ref is not None else [])
         desc = 'Mimi đang sửa hình…' if op == 'edit' else 'Mimi đang vẽ hình…'
         await _emit(emitter, _status(desc, False))
         ok, cost, out_bytes = 0, None, 0
@@ -653,8 +697,8 @@ class Tools:
             else:
                 body = {'model': model, 'prompt': prompt, 'n': 1, 'output_format': 'png',
                         'aspect_ratio': 'auto', 'resolution': self.valves.RESOLUTION}
-            if input_ref is not None:
-                body['input_references'] = [{'type': 'image_url', 'image_url': {'url': input_ref}}]
+            if refs:
+                body['input_references'] = [{'type': 'image_url', 'image_url': {'url': u}} for u in refs]
             tick_started = time.monotonic()
             if emitter is not None:
                 ticker = asyncio.create_task(_tick())
@@ -675,7 +719,7 @@ class Tools:
                 await _emit(emitter, {'type': 'files', 'data': {'files': [{'type': 'image', 'url': url}]}})
         except urllib.error.HTTPError as e:
             code = _incident(str(e.code))
-            detail = _http_error_detail(e, key, prompt, input_ref)
+            detail = _http_error_detail(e, key, prompt, *refs)
             if detail:
                 logger.error('TITO-ERR %s mimi_image body %s', code, detail)
             text = _error(e.code, code)
@@ -696,7 +740,7 @@ class Tools:
                 except Exception:
                     pass
             await _emit(emitter, _status(desc, True))
-        _log_call(op, ok, started, cost, in_bytes, out_bytes)
+        _log_call(op, ok, started, cost, in_bytes, out_bytes, len(refs))
         return text
 
     async def edit_image(self, change: str = '', kind: str = 'beauty', face: str = '',
@@ -726,7 +770,8 @@ class Tools:
         key, refused = self._gate('edit', __user__, started)
         if refused:
             return refused
-        raw = await _find_image(__messages__, __files__ or (__metadata__ or {}).get('files'), __user__, __metadata__)
+        raw, ref, _depth = await _find_base(__messages__, __files__ or (__metadata__ or {}).get('files'), __metadata__, __user__,
+                                            self.valves.MIMI_REF_AFTER)
         if raw is None:
             _log_call('edit', 0, started, None, 0, 0)
             return NO_PHOTO
@@ -741,8 +786,17 @@ class Tools:
             prompt = build_neutral_prompt(recipes, change)
         else:
             prompt = build_beauty_prompt(face, change, recipes)
+        inputs, in_bytes = [_data_url(jpeg)], len(jpeg)
+        if ref:  # chained edit: image 2 = the original upload, for her face only
+            try:
+                ref_jpeg, _rw, _rh = _to_jpeg(ref)
+                inputs.append(_data_url(ref_jpeg))
+                in_bytes += len(ref_jpeg)
+                prompt = REF_LINE + '\n' + prompt
+            except Exception:
+                logger.error('TITO-ERR mimi_image ref_image unreadable; sending one image', exc_info=True)
         return await self._run_http(
-            'edit', key, prompt, _data_url(jpeg), len(jpeg),
+            'edit', key, prompt, inputs if len(inputs) > 1 else inputs[0], in_bytes,
             __user__, __request__, __event_emitter__, __metadata__, started, (w, h),
         )
 
