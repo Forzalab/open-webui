@@ -64,6 +64,8 @@ services:
       TITO_DISCORD_WEBHOOK: ${TITO_DISCORD_WEBHOOK}
       TITO_URGENT_WEBHOOK: ${TITO_URGENT_WEBHOOK:-}
       TITO_TOOLS_FILE: /app/backend/data/tito-tools.json
+      # Mimi's own frozen tools file: the startup self-check only rewrites TITO_TOOLS_FILE, so this one keeps edit_image/generate_image. Only the O4 merge may edit it.
+      MIMI_TOOLS_FILE: /app/backend/data/mimi-tools.json
       # Startup self-check runs as this non-admin user (Dad); unset = self-check skipped.
       TITO_SELFCHECK_USER_ID: ${TITO_SELFCHECK_USER_ID:-2ce35e4f-e74d-4590-b55f-52e386fcafde}
       TITO_SOFT_CAP_USD: "30"
