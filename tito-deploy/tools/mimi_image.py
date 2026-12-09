@@ -1,7 +1,7 @@
 """
 title: Mimi Image
 author: tito
-version: 0.4.4
+version: 0.4.5
 description: Sửa ảnh đã gửi hoặc vẽ ảnh mới qua OpenRouter (Mimi + Tito).
 """
 
@@ -573,6 +573,23 @@ def _gpt_size(w: int, h: int) -> tuple[str, str]:
     return aspect_ratio, size
 
 
+_GEMINI_RATIOS = ('1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9')
+
+
+def _gemini_ratio(w: int, h: int) -> str:
+    """Closest ratio Gemini accepts (it rejects 'auto'), by |log(w/h) - log(ratio)|."""
+    try:
+        target = math.log(float(w) / float(h))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return '1:1'
+
+    def dist(r: str) -> float:
+        a, b = r.split(':')
+        return abs(target - math.log(int(a) / int(b)))
+
+    return min(_GEMINI_RATIOS, key=dist)
+
+
 def _data_url(jpeg: bytes) -> str:
     return 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode('ascii')
 
@@ -695,8 +712,9 @@ class Tools:
                         'quality': self.valves.QUALITY,
                         'provider': {'options': {'openai': {'complexity': self.valves.COMPLEXITY}}}}
             else:
+                ratio = (_gemini_ratio(*dims) if dims else '1:1') if model.startswith('google/') else 'auto'
                 body = {'model': model, 'prompt': prompt, 'n': 1, 'output_format': 'png',
-                        'aspect_ratio': 'auto', 'resolution': self.valves.RESOLUTION}
+                        'aspect_ratio': ratio, 'resolution': self.valves.RESOLUTION}
             if refs:
                 body['input_references'] = [{'type': 'image_url', 'image_url': {'url': u}} for u in refs]
             tick_started = time.monotonic()
