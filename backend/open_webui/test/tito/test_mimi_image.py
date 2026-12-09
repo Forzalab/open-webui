@@ -723,7 +723,7 @@ def test_wait_ticker_emits_working_statuses_then_done(monkeypatch, tmp_path):
     # SOURCE: v0.4.1 SPEC 1+2 - while the slow HTTP call runs, a ticker emits
     # done=False wait statuses every TICK_SECONDS; the last status is done=True.
     _require()
-    assert 'version: 0.4.4' in (module.__doc__ or '')
+    assert 'version: 0.4.5' in (module.__doc__ or '')
     assert '"- ' not in (module.Tools.edit_image.__doc__ or '')
     _patch_save(monkeypatch)
 
@@ -953,3 +953,13 @@ def test_per_user_daily_cap_override():
     v = mod.Tools.Valves(DAILY_CAP_USD=1.0, DAILY_CAP_OVERRIDES='u-ngan=2.0, other=0.5')
     assert mod._user_cap(v, {'id': 'u-ngan'}) == 2.0 and mod._user_cap(v, {'id': 'other'}) == 0.5
     assert mod._user_cap(v, {'id': 'someone'}) == 1.0 and mod._user_cap(mod.Tools.Valves(), {'id': 'x'}) == 1.0
+
+
+def test_gemini_ratio_never_auto():
+    # SOURCE: Dec 8 21:2x PST - OR 400 "aspect_ratio auto not supported" for google/gemini-nano-banana-3
+    _require()
+    assert module._gemini_ratio(2992, 2992) == '1:1'
+    assert module._gemini_ratio(3000, 4000) == '3:4'
+    assert module._gemini_ratio(1080, 1920) == '9:16'
+    assert module._gemini_ratio(4000, 3000) == '4:3'
+    assert module._gemini_ratio(0, 0) == '1:1'
