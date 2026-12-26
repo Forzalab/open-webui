@@ -8,10 +8,13 @@ config, or env imports so its functions remain unit-testable without a live app.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
 import secrets
+import stat
+import tempfile
 import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
@@ -398,6 +401,77 @@ def tito_required_tool_names() -> list[str]:
 def tito_missing_tools(present_names) -> list[str]:
     present = set(present_names or [])
     return [name for name in tito_required_tool_names() if name not in present]
+
+
+# To remove a tool on purpose: write its name (one per line) into `<path>.accept`, then restart.
+def write_tools_file(path: str, payload: list[dict]) -> list[str]:
+    """Write the tools file without ever dropping a tool in silence.
+
+    Returns the messages to send; an empty list means all good. Raises if the
+    write fails, leaving the old file as it was.
+    """
+    target = os.path.realpath(path)
+    marker = f'{path}.accept'
+    broken = ['tools file is broken, not touched']
+
+    mode = 0o644
+    owner = None
+    old = []
+    try:
+        with open(target, 'rb') as fh:
+            info = os.fstat(fh.fileno())
+            mode = stat.S_IMODE(info.st_mode)
+            owner = (info.st_uid, info.st_gid)
+            raw = fh.read()
+        if raw:
+            old = json.loads(raw.decode('utf-8'))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError):
+        return broken
+    if not isinstance(old, list) or not all(isinstance(i, dict) and isinstance(i.get('name'), str) for i in old):
+        return broken
+
+    accepted = set()
+    has_marker = os.path.exists(marker)
+    if has_marker:
+        with open(marker, encoding='utf-8-sig') as fh:
+            accepted = {line.strip() for line in fh if line.strip()}
+
+    present = {item['name'] for item in payload}
+    gone = [item for item in old if item['name'] not in present]
+    kept = [item for item in gone if item['name'] not in accepted]
+    removed = [item['name'] for item in gone if item['name'] in accepted]
+    new = payload + kept
+
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix='.tools-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            if owner:
+                try:
+                    os.fchown(fh.fileno(), *owner)
+                except OSError:
+                    log.warning('Tito tools file: could not keep the old owner')
+            os.fchmod(fh.fileno(), mode)
+            json.dump(new, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    if has_marker:
+        os.unlink(marker)
+
+    messages = []
+    if not old:
+        names = ', '.join(item['name'] for item in new)
+        messages.append(f'tools file was missing or empty, written new: {len(new)} tools: {names}')
+    if kept:
+        messages.append(f"lost tools kept in the file: {', '.join(item['name'] for item in kept)}")
+    if removed:
+        messages.append(f"removed on purpose: {', '.join(removed)}")
+    return messages
 
 
 def tito_model_checks(model: dict) -> list[str]:

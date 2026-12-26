@@ -606,8 +606,9 @@ async def lifespan(app: FastAPI):
                             }
                             for name, tool in tools.items()
                         ]
-                        with open(tools_file, 'w') as fh:
-                            fh.write(JSONCodec.dumps(payload))
+                        for message in tito.write_tools_file(tools_file, payload):
+                            log.error('Tito tools file: %s', message)
+                            await tito_notify(f'Tito tools file: {message}', {})
                     except Exception:
                         log.exception('Tito self-check tool dump failed')
                         await tito_notify('Tito self-check failed: tool dump error', {})
